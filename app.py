@@ -14,6 +14,44 @@ st.set_page_config(page_title="AgenteSV · BPAD", layout="wide")
 INDEX_PATH = Path("index/chunks.jsonl")
 DEFAULT_PLAZOS = {"Crítico": 7, "Mayor": 15, "Menor": 30}
 
+AREA_RULES = [
+    (
+        "Dispensación y antibióticos",
+        ["antibiót", "antibiot", "receta", "libro de antib", "dispens"],
+        "Guía Verificación BPAD (SRS) / Ley de Medicamentos",
+        "Auditar archivo y foliado de recetas, capacitar al personal en dispensación y verificar registro completo en libro/bitácora.",
+        "Archivo foliado de recetas + bitácora actualizada + acta de capacitación firmada.",
+    ),
+    (
+        "Cadena de frío y temperatura",
+        ["temperat", "refriger", "calibr", "termómet", "termomet", "2 a 8", "2-8", "cadena de frío", "bodega donde se tomaran"],
+        "Guía Verificación BPAD (SRS) · Sec. 2.31-2.33 / RTS 11.02.04:24",
+        "Restablecer control térmico (2-8 °C donde aplique), verificar calibración del equipo y estandarizar registros diarios (mín. 2 lecturas/día).",
+        "Bitácora térmica completa + certificado/verificación de termómetro + plan de contingencia.",
+    ),
+    (
+        "Vencidos, cuarentena y devoluciones",
+        ["vencid", "cuarenten", "devolu", "avería", "averia", "rechaz", "deterior", "compra errónea"],
+        "Guía Verificación BPAD (SRS) · Sec. 2.6 y 6.2 / RTS 11.02.04:24",
+        "Segregar físicamente productos vencidos, dañados o en devolución, actualizar el POE de bajas/devoluciones y bloquear su venta en sistema.",
+        "Área rotulada y restringida + acta/guía de devolución o disposición final + POE actualizado.",
+    ),
+    (
+        "Medicamentos controlados",
+        ["psicotróp", "psicotrop", "estupefac", "controlad", "bajo llave"],
+        "Guía Verificación BPAD (SRS) · Sec. 4.3-4.4 / RTS 11.02.04:24",
+        "Restringir el acceso físico bajo llave/resguardo del regente y conciliar existencias con facturas y libros de control.",
+        "Conciliación de inventario firmada + respaldo de facturas + evidencia de resguardo.",
+    ),
+    (
+        "Infraestructura, higiene y personal",
+        ["higiene", "seguridad", "tarima", "estant", "limpiez", "ventil", "piso", "pared", "uniforme", "personal"],
+        "Guía Verificación BPAD (SRS) · Sec. 2.1-2.17 / RTS 11.02.04:24",
+        "Corregir condiciones locativas o de estiba (separación mínima de 10 cm cuando aplique) y reforzar medidas de higiene del personal.",
+        "Fotografías del antes y después + registro de limpieza/mantenimiento + lista de chequeo.",
+    ),
+]
+
 
 @st.cache_data
 def load_chunks(path: Path) -> list[dict]:
@@ -28,8 +66,25 @@ def load_chunks(path: Path) -> list[dict]:
     return rows
 
 
+def normalize_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def classify_area_and_capa(text: str) -> tuple[str, str, str, str]:
+    low = normalize_text(text)
+    for area, keywords, ref, accion, evidencia in AREA_RULES:
+        if any(k in low for k in keywords):
+            return area, ref, accion, evidencia
+    return (
+        "Documentación y gestión BPAD",
+        "Guía Verificación BPAD (SRS) / RTS 11.02.04:24",
+        "Revisar el requisito observado, documentar causa raíz y actualizar el POE correspondiente.",
+        "POE/registro actualizado + evidencia fotográfica o acta de verificación del regente.",
+    )
+
+
 def tokenize(text: str) -> set[str]:
-    return set(re.findall(r"[a-záéíóúñ0-9]+", (text or "").lower()))
+    return set(re.findall(r"[a-záéíóúñ0-9]+", normalize_text(text)))
 
 
 def match_chunks(query: str, chunks: list[dict], fuentes: list[str], area: str, top_k: int = 3) -> list[dict]:
@@ -53,32 +108,57 @@ def match_chunks(query: str, chunks: list[dict], fuentes: list[str], area: str, 
 
 def parse_pdf_hallazgos(uploaded_file) -> pd.DataFrame:
     reader = PdfReader(uploaded_file)
-    full_text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    lines = [ln.strip() for ln in full_text.splitlines() if len(ln.strip()) > 15]
+    raw_lines = []
+    for page in reader.pages:
+        txt = page.extract_text() or ""
+        for ln in txt.splitlines():
+            clean = re.sub(r"\s+", " ", ln).strip()
+            if len(clean) >= 18:
+                raw_lines.append(clean)
+
+    # Une líneas cortadas cuando la siguiente no empieza con numeración ni mayúscula de nuevo ítem
+    merged = []
+    for ln in raw_lines:
+        if (
+            merged
+            and not re.match(r"^(\d+(\.\d+)?[\).\s]|hallazgo|observaci[oó]n)", ln.lower())
+            and not merged[-1].endswith((".", ":", ";"))
+            and len(merged[-1]) < 140
+        ):
+            merged[-1] = f"{merged[-1]} {ln}"
+        else:
+            merged.append(ln)
 
     keywords = [
         "hallazgo", "observación", "observacion", "no cumple", "incumplimiento",
-        "falta", "deficiencia", "vencid", "temperatura", "receta", "sin ", "debe ",
+        "falta", "deficiencia", "vencid", "temperatura", "receta", "libro",
+        "devolu", "cuarenten", "higiene", "seguridad", "procedimiento", "archivo",
     ]
+    seen = set()
     rows = []
     today_str = datetime.today().strftime("%Y-%m-%d")
 
-    for ln in lines:
-        low = ln.lower()
-        if any(k in low for k in keywords):
-            if any(c in low for c in ["crítico", "critico", "vencid", "refriger", "psicotróp", "estupefac", "antibiót"]):
+    for ln in merged:
+        key = re.sub(r"[^a-záéíóúñ0-9]+", "", normalize_text(ln))[:120]
+        if not key or key in seen:
+            continue
+        if any(k in normalize_text(ln) for k in keywords):
+            seen.add(key)
+            area, _, _, evidencia = classify_area_and_capa(ln)
+            low = normalize_text(ln)
+            if any(c in low for c in ["crítico", "critico", "vencid", "refriger", "psicotróp", "psicotrop", "estupefac", "antibiót", "antibiot"]):
                 crit = "Crítico"
-            elif any(c in low for c in ["mayor", "registro", "tarima", "document", "receta"]):
+            elif any(c in low for c in ["mayor", "registro", "tarima", "document", "receta", "libro", "devolu"]):
                 crit = "Mayor"
             else:
                 crit = "Menor"
 
             rows.append({
-                "area": "Por clasificar",
-                "hallazgo": ln[:300],
+                "area": area,
+                "hallazgo": ln[:280],
                 "criticidad": crit,
                 "responsable": "Regente Farmacéutico",
-                "evidencia_cierre": "",
+                "evidencia_cierre": evidencia,
                 "fecha_inspeccion": today_str,
                 "plazo_dias": DEFAULT_PLAZOS[crit],
                 "estado": "Pendiente",
@@ -89,10 +169,16 @@ def parse_pdf_hallazgos(uploaded_file) -> pd.DataFrame:
 
 def build_cronograma(hallazgos_df: pd.DataFrame, chunks: list[dict], fuentes: list[str], area: str) -> pd.DataFrame:
     records = []
-    for idx, row in hallazgos_df.iterrows():
-        hallazgo = str(row.get("hallazgo", "")).strip()
+    seen_hallazgos = set()
+
+    for _, row in hallazgos_df.iterrows():
+        hallazgo = re.sub(r"\s+", " ", str(row.get("hallazgo", "")).strip())
         if not hallazgo:
             continue
+        dedup_key = re.sub(r"[^a-záéíóúñ0-9]+", "", normalize_text(hallazgo))[:120]
+        if dedup_key in seen_hallazgos:
+            continue
+        seen_hallazgos.add(dedup_key)
 
         criticidad = str(row.get("criticidad", "Mayor")).strip()
         if criticidad not in DEFAULT_PLAZOS:
@@ -113,22 +199,28 @@ def build_cronograma(hallazgos_df: pd.DataFrame, chunks: list[dict], fuentes: li
 
         fecha_limite = fecha_base + timedelta(days=dias_plazo)
 
-        ref = match_chunks(hallazgo, chunks, fuentes, area, top_k=1)
-        top_ref = ref[0] if ref else {}
-        norma_ref = f"{top_ref.get('fuente', 'Sin coincidencia')} (p. {top_ref.get('pagina_inicio', '-')})"
+        area_rule, ref_rule, accion_rule, evidencia_rule = classify_area_and_capa(hallazgo)
+        area_row = str(row.get("area", "")).strip()
+        area_final = area_row if area_row and area_row != "Por clasificar" else area_rule
 
-        area_val = str(row.get("area", "")).strip()
-        if not area_val or area_val == "Por clasificar":
-            area_val = str(top_ref.get("seccion", "General"))
+        ref_chunks = match_chunks(hallazgo, chunks, fuentes, "Todas", top_k=1)
+        if ref_chunks and normalize_text(ref_chunks[0].get("seccion", "")) in normalize_text(area_final):
+            top_ref = ref_chunks[0]
+            norma_ref = f"{top_ref.get('fuente', ref_rule)} (p. {top_ref.get('pagina_inicio', '-')})"
+        else:
+            norma_ref = ref_rule
+
+        evidencia_row = str(row.get("evidencia_cierre", "")).strip()
+        evidencia_final = evidencia_row if evidencia_row and evidencia_row != "Pendiente de adjuntar" else evidencia_rule
 
         records.append({
             "Item": len(records) + 1,
-            "Área / Bloque": area_val,
+            "Área / Bloque": area_final,
             "Hallazgo": hallazgo,
             "Criticidad": criticidad,
             "Referencia normativa": norma_ref,
-            "Acción correctiva / preventiva": f"Corregir causa raíz de '{hallazgo}', documentar evidencia y verificar cierre.",
-            "Evidencia de cierre": str(row.get("evidencia_cierre", "")).strip() or "Pendiente de adjuntar",
+            "Acción correctiva / preventiva": accion_rule,
+            "Evidencia de cierre": evidencia_final,
             "Responsable": responsable,
             "Fecha inspección": fecha_base.isoformat(),
             "Días plazo": dias_plazo,
@@ -184,7 +276,7 @@ def render_printable_html(cron_df: pd.DataFrame, establecimiento: str, nombre_es
   </div>
   <div class="header">
     <h1>Plan de Acciones Correctivas y Preventivas (CAPA) — BPAD</h1>
-    <div>AgenteSV · Basado en normativa de la Superintendencia de Regulación Sanitaria (SRS), El Salvador</div>
+    <div>AgenteSV · Referencia orientativa basada en SRS / RTS 11.02.04:24 (El Salvador)</div>
   </div>
   <div class="meta">
     <div><strong>Establecimiento:</strong> {html.escape(nombre_estab or establecimiento)}</div>
@@ -253,19 +345,9 @@ if "inspecciones_df" not in st.session_state:
             "hallazgo": "Registro de refrigerador incompleto el fin de semana",
             "criticidad": "Crítico",
             "responsable": "Regente Farmacéutico",
-            "evidencia_cierre": "Bitácora firmada de 2 lecturas diarias + certificado de calibración",
+            "evidencia_cierre": "Bitácora térmica completa + certificado/verificación de termómetro",
             "fecha_inspeccion": datetime.today().strftime("%Y-%m-%d"),
             "plazo_dias": 7,
-            "estado": "Pendiente",
-        },
-        {
-            "area": "Infraestructura y almacenamiento",
-            "hallazgo": "Cajas apoyadas directo en el piso sin tarima",
-            "criticidad": "Mayor",
-            "responsable": "Auxiliar de bodega",
-            "evidencia_cierre": "Fotografía de estibas sobre tarima a >=10 cm del piso y pared",
-            "fecha_inspeccion": datetime.today().strftime("%Y-%m-%d"),
-            "plazo_dias": 15,
             "estado": "Pendiente",
         },
     ])
@@ -286,7 +368,7 @@ if modo == "Inspecciones y Cronograma CAPA":
                 if uploaded.name.lower().endswith(".pdf"):
                     df_in = parse_pdf_hallazgos(uploaded)
                     if df_in.empty:
-                        st.warning("El PDF no tiene texto seleccionable o no se detectaron hallazgos (si es escaneado, transcríbelo o súbelo como CSV).")
+                        st.warning("El PDF no tiene texto seleccionable o no se detectaron hallazgos.")
                 elif uploaded.name.lower().endswith(".csv"):
                     df_in = pd.read_csv(uploaded)
                 else:
@@ -298,7 +380,7 @@ if modo == "Inspecciones y Cronograma CAPA":
                         df_in["evidencia_cierre"] = ""
                     st.session_state.inspecciones_df = df_in
                     st.session_state["last_uploaded_key"] = file_key
-                    st.success(f"Se cargaron {len(df_in)} hallazgos desde {uploaded.name}.")
+                    st.success(f"Se cargaron {len(df_in)} hallazgos depurados desde {uploaded.name}.")
     with col_tpl:
         plantilla = st.session_state.inspecciones_df.to_csv(index=False).encode("utf-8")
         st.download_button("Descargar plantilla CSV", plantilla, "plantilla_inspeccion_bpad.csv", "text/csv")
@@ -308,19 +390,20 @@ if modo == "Inspecciones y Cronograma CAPA":
         area_h = c1.text_input("Área / Bloque", placeholder="Ej: Dispensación y antibióticos")
         crit_h = c2.selectbox("Criticidad", ["Crítico", "Mayor", "Menor"], index=1)
         resp_h = c3.text_input("Responsable", value="Regente Farmacéutico")
-        desc_h = st.text_area("Hallazgo observado", placeholder="Ej: Recetas de antibióticos sin foliar ni archivar por periodo requerido.")
-        evid_h = st.text_input("Evidencia de cierre esperada", placeholder="Ej: Foto de archivo foliado + procedimiento SOP firmado")
+        desc_h = st.text_area("Hallazgo observado", placeholder="Ej: Recetas de antibióticos sin foliar ni archivar.")
+        evid_h = st.text_input("Evidencia de cierre esperada", placeholder="Ej: Archivo foliado + bitácora verificada")
         c4, c5 = st.columns(2)
         fecha_h = c4.date_input("Fecha de inspección", value=datetime.today().date())
         plazo_h = c5.number_input("Plazo (días)", min_value=1, max_value=180, value=DEFAULT_PLAZOS[crit_h])
         if st.form_submit_button("Agregar hallazgo a la inspección"):
             if desc_h.strip():
+                area_auto, _, _, evid_auto = classify_area_and_capa(desc_h)
                 nuevo = pd.DataFrame([{
-                    "area": area_h.strip() or "General",
+                    "area": area_h.strip() or area_auto,
                     "hallazgo": desc_h.strip(),
                     "criticidad": crit_h,
                     "responsable": resp_h.strip() or "Regente Farmacéutico",
-                    "evidencia_cierre": evid_h.strip(),
+                    "evidencia_cierre": evid_h.strip() or evid_auto,
                     "fecha_inspeccion": fecha_h.isoformat(),
                     "plazo_dias": int(plazo_h),
                     "estado": "Pendiente",
@@ -328,7 +411,6 @@ if modo == "Inspecciones y Cronograma CAPA":
                 st.session_state.inspecciones_df = pd.concat([st.session_state.inspecciones_df, nuevo], ignore_index=True)
                 st.rerun()
 
-    st.markdown("**Hallazgos de la inspección (editable en tabla):**")
     edited_df = st.data_editor(
         st.session_state.inspecciones_df,
         num_rows="dynamic",
@@ -391,4 +473,4 @@ else:
                 "text/csv",
             )
 
-st.caption("AgenteSV · Hecho en El Salvador — Herramienta de apoyo técnico. Verificar siempre contra la normativa vigente publicada por la SRS.")
+st.caption("AgenteSV · Hecho en El Salvador — Referencia orientativa; cotejar siempre con la Guía BPAD vigente de la SRS y RTS 11.02.04:24.")
