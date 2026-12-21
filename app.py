@@ -17,27 +17,31 @@ DEFAULT_PLAZOS = {"Crítico": 7, "Mayor": 15, "Menor": 30}
 AREA_RULES = [
     (
         "Dispensación y antibióticos",
+        "POE-BPAD-02",
         ["antibiót", "antibiot", "receta", "libro de antib", "dispens"],
         "Guía Verificación BPAD (SRS) / Ley de Medicamentos",
         "Auditar archivo y foliado de recetas, capacitar al personal en dispensación y verificar registro completo en libro/bitácora.",
-        "Archivo foliado de recetas + bitácora actualizada + acta de capacitación firmada.",
+        "Archivo foliado de recetas (FOR-BPAD-02A) + acta de conciliación mensual (FOR-BPAD-02B).",
     ),
     (
         "Cadena de frío y temperatura",
+        "POE-BPAD-01",
         ["temperat", "refriger", "calibr", "termómet", "termomet", "2 a 8", "2-8", "cadena de frío", "bodega donde se tomaran"],
         "Guía Verificación BPAD (SRS) · Sec. 2.31-2.33 / RTS 11.02.04:24",
         "Restablecer control térmico (2-8 °C donde aplique), verificar calibración del equipo y estandarizar registros diarios (mín. 2 lecturas/día).",
-        "Bitácora térmica completa + certificado/verificación de termómetro + plan de contingencia.",
+        "Bitácora térmica completa (FOR-BPAD-01A) + registro de desviación CAPA (FOR-BPAD-01B).",
     ),
     (
         "Vencidos, cuarentena y devoluciones",
+        "POE-BPAD-03",
         ["vencid", "cuarenten", "devolu", "avería", "averia", "rechaz", "deterior", "compra errónea"],
         "Guía Verificación BPAD (SRS) · Sec. 2.6 y 6.2 / RTS 11.02.04:24",
         "Segregar físicamente productos vencidos, dañados o en devolución, actualizar el POE de bajas/devoluciones y bloquear su venta en sistema.",
-        "Área rotulada y restringida + acta/guía de devolución o disposición final + POE actualizado.",
+        "Registro de segregación y devoluciones (FOR-BPAD-03A) + acta de cierre de baja (FOR-BPAD-03B).",
     ),
     (
         "Medicamentos controlados",
+        "POE-BPAD-02",
         ["psicotróp", "psicotrop", "estupefac", "controlad", "bajo llave"],
         "Guía Verificación BPAD (SRS) · Sec. 4.3-4.4 / RTS 11.02.04:24",
         "Restringir el acceso físico bajo llave/resguardo del regente y conciliar existencias con facturas y libros de control.",
@@ -45,10 +49,11 @@ AREA_RULES = [
     ),
     (
         "Infraestructura, higiene y personal",
+        "POE-BPAD-04",
         ["higiene", "seguridad", "tarima", "estant", "limpiez", "ventil", "piso", "pared", "uniforme", "personal"],
         "Guía Verificación BPAD (SRS) · Sec. 2.1-2.17 / RTS 11.02.04:24",
         "Corregir condiciones locativas o de estiba (separación mínima de 10 cm cuando aplique) y reforzar medidas de higiene del personal.",
-        "Fotografías del antes y después + registro de limpieza/mantenimiento + lista de chequeo.",
+        "Lista de limpieza y estiba (FOR-BPAD-04A) + verificación de evidencia CAPA (FOR-BPAD-04B).",
     ),
 ]
 
@@ -70,16 +75,17 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
-def classify_area_and_capa(text: str) -> tuple[str, str, str, str]:
+def classify_area_and_capa(text: str) -> tuple[str, str, str, str, str]:
     low = normalize_text(text)
-    for area, keywords, ref, accion, evidencia in AREA_RULES:
+    for area, poe_code, keywords, ref, accion, evidencia in AREA_RULES:
         if any(k in low for k in keywords):
-            return area, ref, accion, evidencia
+            return area, poe_code, ref, accion, evidencia
     return (
         "Documentación y gestión BPAD",
+        "POE-BPAD-04",
         "Guía Verificación BPAD (SRS) / RTS 11.02.04:24",
         "Revisar el requisito observado, documentar causa raíz y actualizar el POE correspondiente.",
-        "POE/registro actualizado + evidencia fotográfica o acta de verificación del regente.",
+        "Hoja de verificación de evidencia CAPA (FOR-BPAD-04B) + POE/registro actualizado.",
     )
 
 
@@ -116,7 +122,6 @@ def parse_pdf_hallazgos(uploaded_file) -> pd.DataFrame:
             if len(clean) >= 18:
                 raw_lines.append(clean)
 
-    # Une líneas cortadas cuando la siguiente no empieza con numeración ni mayúscula de nuevo ítem
     merged = []
     for ln in raw_lines:
         if (
@@ -144,7 +149,7 @@ def parse_pdf_hallazgos(uploaded_file) -> pd.DataFrame:
             continue
         if any(k in normalize_text(ln) for k in keywords):
             seen.add(key)
-            area, _, _, evidencia = classify_area_and_capa(ln)
+            area, poe_code, _, _, evidencia = classify_area_and_capa(ln)
             low = normalize_text(ln)
             if any(c in low for c in ["crítico", "critico", "vencid", "refriger", "psicotróp", "psicotrop", "estupefac", "antibiót", "antibiot"]):
                 crit = "Crítico"
@@ -155,6 +160,7 @@ def parse_pdf_hallazgos(uploaded_file) -> pd.DataFrame:
 
             rows.append({
                 "area": area,
+                "codigo_poe": poe_code,
                 "hallazgo": ln[:280],
                 "criticidad": crit,
                 "responsable": "Regente Farmacéutico",
@@ -199,9 +205,12 @@ def build_cronograma(hallazgos_df: pd.DataFrame, chunks: list[dict], fuentes: li
 
         fecha_limite = fecha_base + timedelta(days=dias_plazo)
 
-        area_rule, ref_rule, accion_rule, evidencia_rule = classify_area_and_capa(hallazgo)
+        area_rule, poe_rule, ref_rule, accion_rule, evidencia_rule = classify_area_and_capa(hallazgo)
         area_row = str(row.get("area", "")).strip()
         area_final = area_row if area_row and area_row != "Por clasificar" else area_rule
+
+        poe_row = str(row.get("codigo_poe", "")).strip()
+        poe_final = poe_row if poe_row else poe_rule
 
         ref_chunks = match_chunks(hallazgo, chunks, fuentes, "Todas", top_k=1)
         if ref_chunks and normalize_text(ref_chunks[0].get("seccion", "")) in normalize_text(area_final):
@@ -216,6 +225,7 @@ def build_cronograma(hallazgos_df: pd.DataFrame, chunks: list[dict], fuentes: li
         records.append({
             "Item": len(records) + 1,
             "Área / Bloque": area_final,
+            "Código POE": poe_final,
             "Hallazgo": hallazgo,
             "Criticidad": criticidad,
             "Referencia normativa": norma_ref,
@@ -240,6 +250,7 @@ def render_printable_html(cron_df: pd.DataFrame, establecimiento: str, nombre_es
         <tr>
             <td style="text-align:center;">{html.escape(str(r['Item']))}</td>
             <td>{html.escape(str(r['Área / Bloque']))}</td>
+            <td style="text-align:center;font-weight:bold;">{html.escape(str(r['Código POE']))}</td>
             <td>{html.escape(str(r['Hallazgo']))}</td>
             <td style="text-align:center;font-weight:bold;color:{badge_color};">{html.escape(crit)}</td>
             <td>{html.escape(str(r['Referencia normativa']))}</td>
@@ -289,6 +300,7 @@ def render_printable_html(cron_df: pd.DataFrame, establecimiento: str, nombre_es
       <tr>
         <th>#</th>
         <th>Área</th>
+        <th>Código POE</th>
         <th>Hallazgo</th>
         <th>Criticidad</th>
         <th>Referencia normativa</th>
@@ -342,10 +354,11 @@ if "inspecciones_df" not in st.session_state:
     st.session_state.inspecciones_df = pd.DataFrame([
         {
             "area": "Cadena de frío y temperatura",
+            "codigo_poe": "POE-BPAD-01",
             "hallazgo": "Registro de refrigerador incompleto el fin de semana",
             "criticidad": "Crítico",
             "responsable": "Regente Farmacéutico",
-            "evidencia_cierre": "Bitácora térmica completa + certificado/verificación de termómetro",
+            "evidencia_cierre": "Bitácora térmica completa (FOR-BPAD-01A) + registro de desviación CAPA (FOR-BPAD-01B).",
             "fecha_inspeccion": datetime.today().strftime("%Y-%m-%d"),
             "plazo_dias": 7,
             "estado": "Pendiente",
@@ -378,6 +391,8 @@ if modo == "Inspecciones y Cronograma CAPA":
                 if not df_in.empty:
                     if "evidencia_cierre" not in df_in.columns:
                         df_in["evidencia_cierre"] = ""
+                    if "codigo_poe" not in df_in.columns:
+                        df_in["codigo_poe"] = df_in["hallazgo"].apply(lambda x: classify_area_and_capa(str(x))[1])
                     st.session_state.inspecciones_df = df_in
                     st.session_state["last_uploaded_key"] = file_key
                     st.success(f"Se cargaron {len(df_in)} hallazgos depurados desde {uploaded.name}.")
@@ -397,9 +412,10 @@ if modo == "Inspecciones y Cronograma CAPA":
         plazo_h = c5.number_input("Plazo (días)", min_value=1, max_value=180, value=DEFAULT_PLAZOS[crit_h])
         if st.form_submit_button("Agregar hallazgo a la inspección"):
             if desc_h.strip():
-                area_auto, _, _, evid_auto = classify_area_and_capa(desc_h)
+                area_auto, poe_auto, _, _, evid_auto = classify_area_and_capa(desc_h)
                 nuevo = pd.DataFrame([{
                     "area": area_h.strip() or area_auto,
+                    "codigo_poe": poe_auto,
                     "hallazgo": desc_h.strip(),
                     "criticidad": crit_h,
                     "responsable": resp_h.strip() or "Regente Farmacéutico",
@@ -416,6 +432,10 @@ if modo == "Inspecciones y Cronograma CAPA":
         num_rows="dynamic",
         use_container_width=True,
         column_config={
+            "codigo_poe": st.column_config.SelectboxColumn(
+                "Código POE",
+                options=["POE-BPAD-01", "POE-BPAD-02", "POE-BPAD-03", "POE-BPAD-04"],
+            ),
             "criticidad": st.column_config.SelectboxColumn("Criticidad", options=["Crítico", "Mayor", "Menor"]),
             "estado": st.column_config.SelectboxColumn("Estado", options=["Pendiente", "En proceso", "Cerrado"]),
         },
